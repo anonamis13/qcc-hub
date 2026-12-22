@@ -55,6 +55,21 @@ type SourceCorrection = {
   status?: 'no_service';
   /** Service times whose online count was entered as 0 but was never measured. */
   clearOnlineFor?: string[];
+  /** Service times that were never held but still occupy a column of zeros. */
+  dropServices?: string[];
+  /** Marks an unusual giving figure as confirmed, so it is not reported as an outlier. */
+  givingConfirmed?: boolean;
+};
+
+/**
+ * Sheets whose own date cell is wrong, confirmed against the giving block and
+ * the following week's "Last Week" figures. Keyed by sheet name so the
+ * override cannot silently land on the wrong week.
+ */
+const SHEET_DATE_CORRECTIONS: Record<string, string> = {
+  // Dated 3/17 but carries March 24's offering, and Easter's "Last Week" total
+  // matches this sheet. March 17's attendance was never recorded.
+  'Service breakdown 3242024': '2024-03-24',
 };
 
 const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
@@ -70,6 +85,17 @@ const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
     reason:
       'Online counts for the morning services were entered as 0 but the stream was not measured; treated as not recorded rather than as zero viewers.',
     clearOnlineFor: ['09:00', '11:00'],
+  },
+  '2024-07-14': {
+    reason:
+      'Serve Day: one gathering at 9:00 before serving in the community. The 11:00 service and the online rebroadcast did not happen, and the stream was not measured.',
+    dropServices: ['11:00', '18:00'],
+    clearOnlineFor: ['09:00'],
+  },
+  '2024-09-15': {
+    reason:
+      'Church birthday and the Brick by Brick building campaign; the unusually large offering is correct as recorded.',
+    givingConfirmed: true,
   },
 };
 
@@ -111,28 +137,39 @@ function asText(cell: ExcelJS.Cell | undefined): string | null {
   return s === '' ? null : s;
 }
 
+/**
+ * A written date anywhere in a cell's text. The note that accompanies a date
+ * sits on either side of it depending on the year ("9/14/2025 (7 year
+ * birthday)" but "Easter Sunday 3/31/24"), and the year is sometimes written
+ * with two digits.
+ */
+const WRITTEN_DATE = /(?:^|[^\d/])(\d{1,2})\/(\d{1,2})\/(\d{2,4})(?![\d/])/;
+
 function isoFromCell(cell: ExcelJS.Cell | undefined): string | null {
   const v = raw(cell);
   if (v instanceof Date) return v.toISOString().slice(0, 10);
   if (typeof v === 'string') {
-    // Some date cells carry an appended note, e.g. "9/14/2025 (7 year birthday)".
-    const m = v.trim().match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+    const m = v.trim().match(WRITTEN_DATE);
     if (m) {
-      const [, mm, dd, yyyy] = m;
+      const [, mm, dd, year] = m;
+      const yyyy = year.length <= 2 ? String(2000 + Number(year)) : year;
       return `${yyyy}-${mm.padStart(2, '0')}-${dd.padStart(2, '0')}`;
     }
   }
   return null;
 }
 
-/** Trailing annotation on an otherwise plain date or title cell. */
+/** Event note sharing a cell with a date, e.g. "Easter Sunday 3/31/24". */
 function annotation(cell: ExcelJS.Cell | undefined): string | null {
   const v = raw(cell);
   if (typeof v !== 'string') return null;
-  const s = v.trim();
-  const m = s.match(/^\d{1,2}\/\d{1,2}\/\d{4}\s*[-–(]?\s*(.+?)\)?$/);
-  if (m && m[1]) return m[1].trim();
-  return null;
+  const m = v.trim().match(WRITTEN_DATE);
+  if (!m) return null;
+  const rest = v
+    .trim()
+    .replace(m[0], ' ')
+    .replace(/^[\s\-–(]+|[\s\-–)]+$/g, '');
+  return rest === '' ? null : rest;
 }
 
 function findRow(ws: ExcelJS.Worksheet, re: RegExp): number | null {
@@ -182,7 +219,10 @@ function normalizeServiceTime(d: Date): { time: string; corrected: boolean } {
 
 const WEEK_METRIC_ROWS: Array<[string, RegExp]> = [
   ['lg_attendance', /^LG Attendance/i],
-  ['ya_lg_attendance', /^YA LG Attendance/i],
+  // The young adults' group row was called "YA Group Attendance", then "YA
+  // Attendance (3rd Thursday)", before settling on "YA LG Attendance". All
+  // three sit in the same slot, immediately above "LG Attendance".
+  ['ya_lg_attendance', /^YA (LG|Group) Attendance|^YA Attendance \(/i],
   ['family_lg_attendance', /^Family LG Attendance/i],
   ['baptisms', /^Baptisms/i],
   ['first_time_guests', /^First Time Guest/i],
@@ -197,10 +237,20 @@ const MINISTRY_HEADINGS: Array<[string, RegExp]> = [
 ];
 
 function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
-  const serviceDate = isoFromCell(ws.getRow(1).getCell(3));
-  if (!serviceDate) return null;
+  // The date the sheet claims for itself, used to match rows within the sheet,
+  // and the date the week is actually filed under.
+  const statedDate = isoFromCell(ws.getRow(1).getCell(3));
+  if (!statedDate) return null;
+  const serviceDate = SHEET_DATE_CORRECTIONS[ws.name] ?? statedDate;
 
   const issues: ParsedIssue[] = [];
+  if (serviceDate !== statedDate) {
+    issues.push({
+      scope: 'service_date',
+      severity: 'corrected',
+      note: `Sheet "${ws.name}" is dated ${statedDate} but records ${serviceDate}; imported as ${serviceDate}.`,
+    });
+  }
 
   // Title and date cells carry ad-hoc event notes ("Snow Storm", "SERVE DAY").
   const titleNote = (() => {
@@ -302,7 +352,7 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
     const rn = findRow(ws, /^Decisions$/i);
     if (rn === null) return null;
     for (let r = rn + 1; r <= Math.min(rn + 4, ws.rowCount); r++) {
-      if (isoFromCell(ws.getRow(r).getCell(1)) === serviceDate) {
+      if (isoFromCell(ws.getRow(r).getCell(1)) === statedDate) {
         return asNumber(ws.getRow(r).getCell(2));
       }
     }
@@ -317,7 +367,7 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
     if (fundsRow === null) return null;
     let col: number | null = null;
     for (let c = 2; c <= 10; c++) {
-      if (isoFromCell(ws.getRow(fundsRow).getCell(c)) === serviceDate) {
+      if (isoFromCell(ws.getRow(fundsRow).getCell(c)) === statedDate) {
         col = c;
         break;
       }
@@ -365,6 +415,12 @@ function applySourceCorrection(week: ParsedWeek) {
     week.services = [];
   }
 
+  if (correction.dropServices) {
+    week.services = week.services
+      .filter((s) => !correction.dropServices!.includes(s.service_time))
+      .map((s, idx) => ({ ...s, sort_order: idx }));
+  }
+
   if (correction.clearOnlineFor) {
     for (const s of week.services) {
       if (correction.clearOnlineFor.includes(s.service_time)) {
@@ -374,7 +430,11 @@ function applySourceCorrection(week: ParsedWeek) {
   }
 
   week.issues.push({
-    scope: correction.status === 'no_service' ? 'status' : 'online_attendance',
+    scope: correction.status === 'no_service'
+      ? 'status'
+      : correction.givingConfirmed
+        ? 'giving'
+        : 'online_attendance',
     severity: 'warning',
     note: correction.reason,
   });
@@ -457,6 +517,40 @@ export async function parseWorkbook(source: string | Buffer): Promise<ParseResul
 
   weeks.sort((a, b) => a.service_date.localeCompare(b.service_date));
 
+  // A Sunday can appear in the giving blocks without having a sheet of its own,
+  // meaning the offering was recorded but the attendance sheet was never made.
+  // The week is kept with no services so it reads as "not recorded" rather than
+  // as a week with no gathering or an attendance of zero.
+  if (weeks.length > 0) {
+    const first = weeks[0].service_date;
+    const last = weeks[weeks.length - 1].service_date;
+    const haveWeek = new Set(weeks.map((w) => w.service_date));
+
+    for (const [date, reported] of givingIndex) {
+      if (haveWeek.has(date) || date < first || date > last) continue;
+      if (!reported.some((r) => (r.giving.tithes_offerings ?? 0) > 0)) continue;
+
+      weeks.push({
+        service_date: date,
+        sheet_name: reported[reported.length - 1].giving.source_sheet,
+        venue: null,
+        note: null,
+        status: 'held',
+        services: [],
+        metrics: {},
+        giving: null,
+        issues: [
+          {
+            scope: 'attendance',
+            severity: 'warning',
+            note: 'Giving was recorded for this Sunday but no attendance sheet exists for it; attendance is imported as not recorded.',
+          },
+        ],
+      });
+    }
+    weeks.sort((a, b) => a.service_date.localeCompare(b.service_date));
+  }
+
   // Where copies of the same Sunday disagree, the latest sheet wins: later
   // sheets reflect corrections made after the original entry.
   const givingConflicts: GivingConflict[] = [];
@@ -464,21 +558,28 @@ export async function parseWorkbook(source: string | Buffer): Promise<ParseResul
     const reported = givingIndex.get(week.service_date);
     if (!reported || reported.length === 0) continue;
 
-    const newest = reported.reduce((a, b) => (b.sheetIndex > a.sheetIndex ? b : a));
-    const distinct = new Set(reported.map((r) => r.giving.tithes_offerings));
-    if (distinct.size > 1) {
+    // Each sheet carries its whole month, so a sheet written before a Sunday
+    // holds a zero for it. Those are placeholders, not reported totals, and
+    // must never outrank a real figure from a later sheet.
+    const counted = reported.filter((r) => (r.giving.tithes_offerings ?? 0) > 0);
+    const pool = counted.length > 0 ? counted : reported;
+    const newest = pool.reduce((a, b) => (b.sheetIndex > a.sheetIndex ? b : a));
+
+    const rejected = pool
+      .filter((r) => r.giving.tithes_offerings !== newest.giving.tithes_offerings)
+      .map((r) => ({
+        value: r.giving.tithes_offerings as number,
+        sheet: r.giving.source_sheet,
+      }));
+
+    if (rejected.length > 0) {
       givingConflicts.push({
         date: week.service_date,
         chosen: {
           value: newest.giving.tithes_offerings as number,
           sheet: newest.giving.source_sheet,
         },
-        rejected: reported
-          .filter((r) => r.giving.tithes_offerings !== newest.giving.tithes_offerings)
-          .map((r) => ({
-            value: r.giving.tithes_offerings as number,
-            sheet: r.giving.source_sheet,
-          })),
+        rejected,
       });
     }
     week.giving = newest.giving;

@@ -153,15 +153,23 @@ export function buildImportReport(result: ParseResult): ImportReport {
 
     if (w.status === 'no_service') continue;
 
-    if (w.services.length === 0) problems.push(`${w.service_date}: no service columns found`);
-
-    const hasAttendance = w.services.some(
-      (s) => s.adult_attendance != null || s.kids_attendance != null || s.online_attendance != null
+    // A week whose missing attendance is already accounted for, such as a
+    // Sunday known only from the giving block.
+    const attendanceExplained = w.issues.some(
+      (i) => i.scope === 'attendance' && i.severity === 'warning'
     );
-    if (!hasAttendance) {
-      problems.push(
-        `${w.service_date}: no attendance recorded anywhere on the sheet${w.note ? ` (note: "${w.note}")` : ''}`
+
+    if (!attendanceExplained) {
+      if (w.services.length === 0) problems.push(`${w.service_date}: no service columns found`);
+
+      const hasAttendance = w.services.some(
+        (s) => s.adult_attendance != null || s.kids_attendance != null || s.online_attendance != null
       );
+      if (!hasAttendance) {
+        problems.push(
+          `${w.service_date}: no attendance recorded anywhere on the sheet${w.note ? ` (note: "${w.note}")` : ''}`
+        );
+      }
     }
 
     const total = inPersonTotal(w);
@@ -184,8 +192,9 @@ export function buildImportReport(result: ParseResult): ImportReport {
       problems.push(`${w.service_date}: online total of ${online} is far from the ${medianOnline} median`);
     }
 
+    const givingExplained = w.issues.some((i) => i.scope === 'giving' && i.severity === 'warning');
     const giving = w.giving?.tithes_offerings;
-    if (giving != null && (giving < 1000 || giving > 250000)) {
+    if (!givingExplained && giving != null && (giving < 1000 || giving > 250000)) {
       problems.push(`${w.service_date}: giving of ${giving} is outside the expected range`);
     }
   }

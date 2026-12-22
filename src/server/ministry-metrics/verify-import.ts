@@ -1,5 +1,6 @@
 import path from 'path';
 import { parseWorkbook, type ParsedWeek } from './parse-workbook.js';
+import { buildImportReport } from './import-report.js';
 import { resolveHighlightDate, sundaysInYear, type HighlightRule } from './calendar.js';
 
 /**
@@ -179,67 +180,9 @@ async function main() {
   // ---- Sanity checks -----------------------------------------------------
   console.log('\nSANITY CHECKS');
   console.log('-'.repeat(100));
-  const problems: string[] = [];
-
-  const median = (xs: number[]) => {
-    if (!xs.length) return null;
-    const s = [...xs].sort((a, b) => a - b);
-    return s[Math.floor(s.length / 2)];
-  };
-  const medianOnline = median(
-    weeks.map((w) => sumOf(w, 'online_attendance')).filter((v): v is number => v != null)
-  );
-  const medianInPerson = median(
-    weeks.map((w) => inPersonTotal(w)).filter((v): v is number => v != null)
-  );
-
-  for (const w of weeks) {
-    // Weeks known to have had no gathering are expected to be empty.
-    if (w.status === 'no_service') continue;
-
-    if (w.services.length === 0) problems.push(`${w.service_date}: no service columns found`);
-
-    // Weeks carrying giving but no attendance at all are blank in the source
-    // spreadsheet, not a parsing failure - they need to be filled in by hand.
-    const hasAttendance = w.services.some(
-      (s) => s.adult_attendance != null || s.kids_attendance != null || s.online_attendance != null
-    );
-    if (!hasAttendance) {
-      problems.push(`${w.service_date}: no attendance recorded anywhere on the sheet${w.note ? ` (note: "${w.note}")` : ''}`);
-    }
-
-    const total = inPersonTotal(w);
-    if (total != null && medianInPerson && (total < medianInPerson * 0.4 || total > medianInPerson * 2.5)) {
-      problems.push(
-        `${w.service_date}: in-person total of ${total} is far from the ${medianInPerson} median${w.note ? ` (note: "${w.note}")` : ''}`
-      );
-    }
-
-    // An already-recorded warning about online figures makes an outlier expected.
-    const onlineExplained = w.issues.some(
-      (i) => i.scope === 'online_attendance' && i.severity === 'warning'
-    );
-    const online = sumOf(w, 'online_attendance');
-    if (
-      !onlineExplained &&
-      online != null &&
-      medianOnline &&
-      (online < medianOnline * 0.2 || online > medianOnline * 3)
-    ) {
-      problems.push(`${w.service_date}: online total of ${online} is far from the ${medianOnline} median`);
-    }
-
-    const giving = w.giving?.tithes_offerings;
-    if (giving != null && (giving < 1000 || giving > 250000)) {
-      problems.push(`${w.service_date}: giving of ${money(giving)} is outside the expected range`);
-    }
-  }
-
-  const seen = new Set<string>();
-  for (const w of weeks) {
-    if (seen.has(w.service_date)) problems.push(`${w.service_date}: appears on more than one sheet`);
-    seen.add(w.service_date);
-  }
+  // The same checks the upload preview runs, so the two can never disagree
+  // about whether a workbook is clean.
+  const { problems } = buildImportReport(result);
 
   if (!problems.length) console.log('no problems found');
   for (const p of problems) console.log(`!! ${p}`);
