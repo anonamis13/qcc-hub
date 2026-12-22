@@ -55,8 +55,12 @@ type SourceCorrection = {
   status?: 'no_service';
   /** Service times whose online count was entered as 0 but was never measured. */
   clearOnlineFor?: string[];
+  /** Any online count of exactly 0 was never measured rather than observed. */
+  clearZeroOnline?: boolean;
   /** Service times that were never held but still occupy a column of zeros. */
   dropServices?: string[];
+  /** Attendance on the sheet is not this week's; giving is still kept. */
+  clearAttendance?: boolean;
   /** Marks an unusual giving figure as confirmed, so it is not reported as an outlier. */
   givingConfirmed?: boolean;
 };
@@ -70,6 +74,13 @@ const SHEET_DATE_CORRECTIONS: Record<string, string> = {
   // Dated 3/17 but carries March 24's offering, and Easter's "Last Week" total
   // matches this sheet. March 17's attendance was never recorded.
   'Service breakdown 3242024': '2024-03-24',
+
+  // Three 2023 tabs were copied from the previous week without updating the
+  // date cell. In each case the following week's "Last Week" total matches this
+  // sheet's own total, placing it on the date its tab is named for.
+  'Service breakdown 5142023': '2023-05-14',
+  'Service breakdown 6112023': '2023-06-11',
+  'Service breakdown 722023': '2023-07-02',
 };
 
 const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
@@ -96,6 +107,33 @@ const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
     reason:
       'Church birthday and the Brick by Brick building campaign; the unusually large offering is correct as recorded.',
     givingConfirmed: true,
+  },
+  '2023-07-16': {
+    reason:
+      'The sheet repeats July 9 in every attendance figure and its "Last Week" row was left blank, so it is a duplicated tab that was never filled in. Attendance is treated as not recorded; the giving recorded for the week is kept.',
+    clearAttendance: true,
+  },
+  // Through the autumn the stream figures were pulled inconsistently and the
+  // slots nobody checked were left as 0 rather than blank.
+  '2023-09-17': {
+    reason: 'Only the 9:00 stream was counted this week; the other services were not measured.',
+    clearZeroOnline: true,
+  },
+  '2023-10-01': {
+    reason: 'The morning streams were not measured; only the evening rebroadcast was counted.',
+    clearZeroOnline: true,
+  },
+  '2023-10-15': {
+    reason: 'The morning streams were not measured; only the evening rebroadcast was counted.',
+    clearZeroOnline: true,
+  },
+  '2023-12-10': {
+    reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
+    clearZeroOnline: true,
+  },
+  '2023-12-17': {
+    reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
+    clearZeroOnline: true,
   },
 };
 
@@ -415,29 +453,28 @@ function applySourceCorrection(week: ParsedWeek) {
     week.services = [];
   }
 
+  if (correction.clearAttendance) week.services = [];
+
   if (correction.dropServices) {
     week.services = week.services
       .filter((s) => !correction.dropServices!.includes(s.service_time))
       .map((s, idx) => ({ ...s, sort_order: idx }));
   }
 
-  if (correction.clearOnlineFor) {
-    for (const s of week.services) {
-      if (correction.clearOnlineFor.includes(s.service_time)) {
-        s.online_attendance = null;
-      }
-    }
+  for (const s of week.services) {
+    if (correction.clearOnlineFor?.includes(s.service_time)) s.online_attendance = null;
+    if (correction.clearZeroOnline && s.online_attendance === 0) s.online_attendance = null;
   }
 
-  week.issues.push({
-    scope: correction.status === 'no_service'
-      ? 'status'
+  const scope = correction.status === 'no_service'
+    ? 'status'
+    : correction.clearAttendance
+      ? 'attendance'
       : correction.givingConfirmed
         ? 'giving'
-        : 'online_attendance',
-    severity: 'warning',
-    note: correction.reason,
-  });
+        : 'online_attendance';
+
+  week.issues.push({ scope, severity: 'warning', note: correction.reason });
 }
 
 export type GivingConflict = {
