@@ -63,6 +63,28 @@ type SourceCorrection = {
   clearAttendance?: boolean;
   /** Marks an unusual giving figure as confirmed, so it is not reported as an outlier. */
   givingConfirmed?: boolean;
+  /** Overrides which part of the week the recorded reason is about. */
+  scope?: string;
+};
+
+/**
+ * Weeks that are absent from the workbook entirely but whose absence is a known
+ * fact rather than missing paperwork. Only applied to years the workbook covers.
+ */
+const SYNTHETIC_WEEKS: Record<string, { status: 'no_service'; reason: string }> = {
+  '2022-12-25': {
+    status: 'no_service',
+    reason:
+      'No services were held on Christmas Day; that year the Christmas services were held on Thursday 22 December.',
+  },
+};
+
+/**
+ * Giving columns headed with something other than a date. Keyed by sheet name
+ * and the exact header text so the mapping cannot land on another year.
+ */
+const GIVING_COLUMN_DATES: Record<string, string> = {
+  'Service breakdown 12222022|12/19 - 12/25': '2022-12-22',
 };
 
 /**
@@ -132,6 +154,33 @@ const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
     clearZeroOnline: true,
   },
   '2023-12-17': {
+    reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
+    clearZeroOnline: true,
+  },
+  '2022-04-17': {
+    reason:
+      'Easter service times were written as pairs ("9:30AM/9:00AM") and it is no longer certain whether the services ran at their usual times or shifted. The usual times are shown; the attendance and giving figures are unaffected.',
+    scope: 'service_time',
+  },
+  '2022-07-17': {
+    status: 'no_service',
+    reason: 'No services held: Serve Day, serving in the community instead of gathering.',
+  },
+  '2022-12-22': {
+    reason:
+      'Christmas services, held on the Thursday. The sheet carries an empty third column at 5:00 PM which is not imported.',
+    dropServices: ['17:00'],
+    scope: 'service_time',
+  },
+  '2022-10-23': {
+    reason: 'The morning streams were not measured; the zeros are blanks rather than viewers.',
+    clearZeroOnline: true,
+  },
+  '2022-12-11': {
+    reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
+    clearZeroOnline: true,
+  },
+  '2022-12-18': {
     reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
     clearZeroOnline: true,
   },
@@ -255,6 +304,21 @@ function normalizeServiceTime(d: Date): { time: string; corrected: boolean } {
   };
 }
 
+/**
+ * Service times are usually time values, but weeks with an unusual schedule
+ * were sometimes typed as text pairing the normal time with that week's, such
+ * as "9:00 AM/5:00 PM". The first time is the one the service ran at.
+ */
+function serviceTimeFromText(s: string): string | null {
+  const m = s.match(/(\d{1,2})(?::(\d{2}))?(?::\d{2})?\s*([AaPp])\.?[Mm]/);
+  if (!m) return null;
+  let h = Number(m[1]);
+  if (h < 1 || h > 12) return null;
+  if (m[3].toLowerCase() === 'p' && h !== 12) h += 12;
+  if (m[3].toLowerCase() === 'a' && h === 12) h = 0;
+  return `${String(h).padStart(2, '0')}:${m[2] ?? '00'}`;
+}
+
 const WEEK_METRIC_ROWS: Array<[string, RegExp]> = [
   ['lg_attendance', /^LG Attendance/i],
   // The young adults' group row was called "YA Group Attendance", then "YA
@@ -307,6 +371,20 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
   const serviceColumns: Array<{ col: number; time: string }> = [];
   for (let col = 3; col <= 10; col++) {
     const v = raw(ws.getRow(2).getCell(col));
+
+    if (typeof v === 'string') {
+      const fromText = serviceTimeFromText(v);
+      if (fromText) {
+        issues.push({
+          scope: `service:${fromText}`,
+          severity: 'corrected',
+          note: `Service time written as "${v.trim()}" rather than a time; read as ${fromText}.`,
+        });
+        serviceColumns.push({ col, time: fromText });
+      }
+      continue;
+    }
+
     if (!(v instanceof Date)) continue;
     const { time, corrected } = normalizeServiceTime(v);
     if (corrected) {
@@ -466,13 +544,14 @@ function applySourceCorrection(week: ParsedWeek) {
     if (correction.clearZeroOnline && s.online_attendance === 0) s.online_attendance = null;
   }
 
-  const scope = correction.status === 'no_service'
-    ? 'status'
-    : correction.clearAttendance
-      ? 'attendance'
-      : correction.givingConfirmed
-        ? 'giving'
-        : 'online_attendance';
+  const scope = correction.scope
+    ?? (correction.status === 'no_service'
+      ? 'status'
+      : correction.clearAttendance
+        ? 'attendance'
+        : correction.givingConfirmed
+          ? 'giving'
+          : 'online_attendance');
 
   week.issues.push({ scope, severity: 'warning', note: correction.reason });
 }
@@ -511,7 +590,11 @@ function givingColumnsOf(ws: ExcelJS.Worksheet): Map<string, ParsedGiving> {
     rn === null ? null : asNumber(ws.getRow(rn).getCell(col));
 
   for (let col = 2; col <= 10; col++) {
-    const date = isoFromCell(ws.getRow(fundsRow).getCell(col));
+    const header = ws.getRow(fundsRow).getCell(col);
+    const headerText = asText(header);
+    const date =
+      isoFromCell(header) ??
+      (headerText ? GIVING_COLUMN_DATES[`${ws.name}|${headerText}`] ?? null : null);
     if (!date) continue;
     out.set(date, {
       tithes_offerings: at(rows.tithes, col),
@@ -587,6 +670,25 @@ export async function parseWorkbook(source: string | Buffer): Promise<ParseResul
     }
     weeks.sort((a, b) => a.service_date.localeCompare(b.service_date));
   }
+
+  // Known gaps that no sheet covers, added only for years this workbook holds.
+  const yearsCovered = new Set(weeks.map((w) => w.service_date.slice(0, 4)));
+  const haveDate = new Set(weeks.map((w) => w.service_date));
+  for (const [date, spec] of Object.entries(SYNTHETIC_WEEKS)) {
+    if (haveDate.has(date) || !yearsCovered.has(date.slice(0, 4))) continue;
+    weeks.push({
+      service_date: date,
+      sheet_name: '(not in workbook)',
+      venue: null,
+      note: null,
+      status: spec.status,
+      services: [],
+      metrics: {},
+      giving: null,
+      issues: [{ scope: 'status', severity: 'warning', note: spec.reason }],
+    });
+  }
+  weeks.sort((a, b) => a.service_date.localeCompare(b.service_date));
 
   // Where copies of the same Sunday disagree, the latest sheet wins: later
   // sheets reflect corrections made after the original entry.

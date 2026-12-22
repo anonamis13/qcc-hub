@@ -44,6 +44,8 @@ async function main() {
 
   const result = await parseWorkbook(path.resolve(file));
   const { weeks, skippedSheets, givingConflicts } = result;
+  // The same report the upload preview shows, so the two can never disagree.
+  const report = buildImportReport(result);
 
   console.log('MINISTRY METRICS - IMPORT VERIFICATION');
   console.log('='.repeat(100));
@@ -81,24 +83,18 @@ async function main() {
   const years = [...new Set(weeks.map((w) => w.service_date.slice(0, 4)))].map(Number);
   console.log('\nCOVERAGE');
   console.log('-'.repeat(100));
-  for (const year of years) {
-    const expected = sundaysInYear(year);
-    const have = new Set(weeks.filter((w) => w.service_date.startsWith(String(year))).map((w) => w.service_date));
-    const missing = expected.filter((d) => !have.has(d));
-    console.log(`${year}: ${have.size} of ${expected.length} Sundays present`);
-    if (missing.length) {
-      const covered = [...have].sort();
-      const first = covered[0];
-      const last = covered[covered.length - 1];
-      const interior = missing.filter((d) => d > first && d < last);
-      const outside = missing.filter((d) => d < first || d > last);
-      console.log(`      absent: ${missing.join(', ')}`);
-      if (interior.length) {
-        console.log(`      -> inside the covered range, recorded as "no service held": ${interior.join(', ')}`);
-      }
-      if (outside.length) {
-        console.log(`      -> outside the covered range, not recorded at all: ${outside.join(', ')}`);
-      }
+  for (const c of report.coverage) {
+    console.log(`${c.year}: ${c.present} of ${c.expected} Sundays present`);
+    const missing = [...c.missingInside, ...c.missingOutside].sort();
+    if (missing.length) console.log(`      absent: ${missing.join(', ')}`);
+    if (c.missingInside.length) {
+      console.log(`      -> inside the covered range, recorded as "no service held": ${c.missingInside.join(', ')}`);
+    }
+    if (c.missingOutside.length) {
+      console.log(`      -> outside the covered range, not recorded at all: ${c.missingOutside.join(', ')}`);
+    }
+    if (c.otherDates.length) {
+      console.log(`      -> also recorded, not a Sunday: ${c.otherDates.join(', ')}`);
     }
   }
 
@@ -180,9 +176,7 @@ async function main() {
   // ---- Sanity checks -----------------------------------------------------
   console.log('\nSANITY CHECKS');
   console.log('-'.repeat(100));
-  // The same checks the upload preview runs, so the two can never disagree
-  // about whether a workbook is clean.
-  const { problems } = buildImportReport(result);
+  const { problems } = report;
 
   if (!problems.length) console.log('no problems found');
   for (const p of problems) console.log(`!! ${p}`);

@@ -16,6 +16,8 @@ export type ImportReport = {
     expected: number;
     missingInside: string[];
     missingOutside: string[];
+    /** Recorded dates that are not Sundays, such as a midweek Christmas service. */
+    otherDates: string[];
   }>;
   schedules: Array<{ schedule: string; weeks: number; first: string; last: string }>;
   venues: Array<{ venue: string; weeks: number; first: string; last: string }>;
@@ -72,13 +74,17 @@ export function buildImportReport(result: ParseResult): ImportReport {
       .sort();
     const first = present[0];
     const last = present[present.length - 1];
-    const missing = expected.filter((d) => !present.includes(d));
+    const presentSet = new Set(present);
+    const missing = expected.filter((d) => !presentSet.has(d));
     return {
       year,
-      present: present.length,
+      // Only Sundays count towards coverage; a midweek Christmas service is
+      // recorded as its own week but does not fill a Sunday's place.
+      present: expected.filter((d) => presentSet.has(d)).length,
       expected: expected.length,
       missingInside: missing.filter((d) => d > first && d < last),
       missingOutside: missing.filter((d) => d < first || d > last),
+      otherDates: present.filter((d) => !expected.includes(d)),
     };
   });
 

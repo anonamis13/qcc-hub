@@ -70,7 +70,20 @@ export function sundayNearest(year: number, monthDay: string): Date {
   return toPrevious <= toNext ? previous : next;
 }
 
+/**
+ * Years where a highlight did not fall where its rule would place it, so that
+ * year-on-year comparisons line up with what actually happened.
+ */
+const HIGHLIGHT_EXCEPTIONS: Record<string, Record<number, string>> = {
+  // Christmas Day 2022 was itself a Sunday and the Christmas services were held
+  // on the Thursday before it, not on the preceding Sunday.
+  christmas: { 2022: '2022-12-22' },
+};
+
 export function resolveHighlightDate(rule: HighlightRule, year: number): string | null {
+  const exception = HIGHLIGHT_EXCEPTIONS[rule.key]?.[year];
+  if (exception) return exception;
+
   switch (rule.rule_type) {
     case 'computed_easter':
       return toIsoDate(easterSunday(year));
