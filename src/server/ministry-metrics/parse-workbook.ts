@@ -61,6 +61,10 @@ type SourceCorrection = {
   dropServices?: string[];
   /** Attendance on the sheet is not this week's; giving is still kept. */
   clearAttendance?: boolean;
+  /** Nobody gathered in person; what was recorded is the stream. */
+  onlineOnly?: boolean;
+  /** The recorded giving figure is not this week's offering. */
+  clearGiving?: boolean;
   /** Marks an unusual giving figure as confirmed, so it is not reported as an outlier. */
   givingConfirmed?: boolean;
   /** Overrides which part of the week the recorded reason is about. */
@@ -76,6 +80,10 @@ const SYNTHETIC_WEEKS: Record<string, { status: 'no_service'; reason: string }> 
     status: 'no_service',
     reason:
       'No services were held on Christmas Day; that year the Christmas services were held on Thursday 22 December.',
+  },
+  '2021-06-06': {
+    status: 'no_service',
+    reason: "No Sunday service: that weekend's service was held on Saturday 5 June.",
   },
 };
 
@@ -183,6 +191,37 @@ const SOURCE_CORRECTIONS: Record<string, SourceCorrection> = {
   '2022-12-18': {
     reason: 'No online figures were recorded this week; the zeros are blanks rather than viewers.',
     clearZeroOnline: true,
+  },
+  '2021-01-03': {
+    reason:
+      'The figure recorded against this week looks like a running total rather than one week\'s offering, so it is left blank rather than counted.',
+    clearGiving: true,
+    scope: 'giving',
+  },
+  '2021-04-04': {
+    reason:
+      'A single combined online figure of 631 was repeated across all four morning columns rather than split between them. It is counted once, giving the 738 total the sheet itself reports.',
+    clearOnlineFor: ['09:45', '11:30', '13:15'],
+  },
+  '2021-12-26': {
+    reason:
+      'No in-person gathering on the Sunday after Christmas; the 148 recorded is the stream.',
+    dropServices: ['11:30', '17:00'],
+    onlineOnly: true,
+    scope: 'attendance',
+  },
+  '2021-05-30': {
+    reason: 'Church at Home week: people were asked to watch the stream rather than gather.',
+    scope: 'in_person',
+  },
+  '2021-06-05': {
+    reason:
+      "That weekend's service was held on the Saturday, so the attendance is one service rather than a full Sunday.",
+    scope: 'in_person',
+  },
+  '2021-01-10': {
+    reason:
+      'Online attendance was several times higher through the early part of 2021, when many were still watching rather than gathering; this figure is consistent with the weeks either side of it.',
   },
 };
 
@@ -327,7 +366,8 @@ const WEEK_METRIC_ROWS: Array<[string, RegExp]> = [
   ['ya_lg_attendance', /^YA (LG|Group) Attendance|^YA Attendance \(/i],
   ['family_lg_attendance', /^Family LG Attendance/i],
   ['baptisms', /^Baptisms/i],
-  ['first_time_guests', /^First Time Guest/i],
+  // Called "First Timers" before the guest wording settled.
+  ['first_time_guests', /^First Time Guest|^First Timers$/i],
   ['dream_team_checkins', /^Dream Team check-?ins/i],
 ];
 
@@ -361,11 +401,16 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
     const m = title.match(/^QUEEN CITY CHURCH\s*[-–]\s*(.+)$/i);
     return m ? m[1].trim() : null;
   })();
-  const note = [titleNote, annotation(ws.getRow(1).getCell(3))]
+  // The venue cell doubles as a place to record the week's event or guest
+  // speaker, e.g. "MEMORIAL HALL - PS STEVE".
+  const venueCell = asText(ws.getRow(2).getCell(1));
+  const venueParts = venueCell ? venueCell.split(/\s+[-–]\s+/) : [];
+  const venue = venueParts.length ? venueParts[0].trim() : null;
+  const venueNote = venueParts.length > 1 ? venueParts.slice(1).join(' - ').trim() : null;
+
+  const note = [titleNote, annotation(ws.getRow(1).getCell(3)), venueNote]
     .filter(Boolean)
     .join('; ') || null;
-
-  const venue = asText(ws.getRow(2).getCell(1));
 
   // Service columns are those in row 2 holding a time value; column B is "Total".
   const serviceColumns: Array<{ col: number; time: string }> = [];
@@ -430,28 +475,17 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
     };
   });
 
-  // The spreadsheet's own row totals in column B were not extended when a third
-  // service was added, so they understate those weeks. Totals are always
-  // recomputed from the per-service cells; a mismatch is recorded so the
-  // dashboard can show where imported figures differ from what was reported.
-  for (const [label, rowNum, field] of [
-    ['Adult attendance', adultRow, 'adult_attendance'],
-    ['Kids attendance', kidsRow, 'kids_attendance'],
-    ['Online attendance', onlineRow, 'online_attendance'],
-  ] as Array<[string, number | null, keyof ParsedService]>) {
-    if (rowNum === null) continue;
-    const stated = asNumber(ws.getRow(rowNum).getCell(2));
-    const parts = services.map((s) => s[field]).filter((v): v is number => typeof v === 'number');
-    if (stated === null || parts.length === 0) continue;
-    const sum = parts.reduce((a, b) => a + b, 0);
-    if (Math.abs(sum - stated) > 0.5) {
-      issues.push({
-        scope: field,
-        severity: 'corrected',
-        note: `${label} reported as ${stated} in the spreadsheet but the per-service figures total ${sum}; the spreadsheet formula omitted a service column. Imported as ${sum}.`,
-      });
-    }
-  }
+  const statedTotals = (
+    [
+      ['Adult attendance', adultRow, 'adult_attendance'],
+      ['Kids attendance', kidsRow, 'kids_attendance'],
+      ['Online attendance', onlineRow, 'online_attendance'],
+    ] as Array<[string, number | null, keyof ParsedService]>
+  ).map(([label, rowNum, field]) => ({
+    label,
+    field,
+    stated: rowNum === null ? null : asNumber(ws.getRow(rowNum).getCell(2)),
+  }));
 
   const metrics: Record<string, number | null> = {};
   for (const [key, re] of WEEK_METRIC_ROWS) {
@@ -462,17 +496,38 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
     metrics[key] = attendanceUnder(ws, re);
   }
 
+  // Life Groups were called Small Groups, laid out as a heading plus an
+  // "Attendance" row rather than a single "LG Attendance" row.
+  if (metrics.lg_attendance == null) {
+    metrics.lg_attendance = attendanceUnder(ws, /^(Small )?Groups\b/i);
+  }
+
   // "Decisions" in column B is a running cumulative total. The weekly figure is
   // on the following row whose label matches this sheet's own date.
   metrics.decisions = (() => {
     const rn = findRow(ws, /^Decisions$/i);
     if (rn === null) return null;
-    for (let r = rn + 1; r <= Math.min(rn + 4, ws.rowCount); r++) {
-      if (isoFromCell(ws.getRow(r).getCell(1)) === statedDate) {
-        return asNumber(ws.getRow(r).getCell(2));
+
+    const onDateRow = (() => {
+      for (let r = rn + 1; r <= Math.min(rn + 4, ws.rowCount); r++) {
+        if (isoFromCell(ws.getRow(r).getCell(1)) === statedDate) {
+          return asNumber(ws.getRow(r).getCell(2));
+        }
       }
+      return null;
+    })();
+
+    // Where a "To date" row carries the running total, the "Decisions" row
+    // itself holds the week's figure; otherwise it is the running total and
+    // the week's figure sits on the row labelled with the date.
+    let hasToDate = false;
+    for (let r = rn + 1; r <= Math.min(rn + 4, ws.rowCount); r++) {
+      const label = asText(ws.getRow(r).getCell(1));
+      if (label && /^To date$/i.test(label)) hasToDate = true;
     }
-    return null;
+    if (hasToDate) return asNumber(ws.getRow(rn).getCell(2)) ?? onDateRow;
+
+    return onDateRow;
   })();
 
   // The giving block repeats the whole month on every sheet, with one column per
@@ -499,7 +554,7 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
       tithes_offerings: valueAt(/^Tithes & Offerings$/i),
       first_time_givers: valueAt(/^First Time Givers$/i),
       first_time_givers_amount: valueAt(/^First Time Givers Amount$/i),
-      donors_giving: valueAt(/^Number of donors giving$/i),
+      donors_giving: valueAt(/^Number of (donors|units) giving$/i),
       tap_form_completions: valueAt(/^Tap Form Completions$/i),
       source_sheet: ws.name,
     } satisfies ParsedGiving;
@@ -518,7 +573,34 @@ function parseSheet(ws: ExcelJS.Worksheet): ParsedWeek | null {
   };
 
   applySourceCorrection(week);
+  recordTotalMismatches(week, statedTotals);
   return week;
+}
+
+/**
+ * The spreadsheet's own totals in column B were not always extended when a
+ * service was added, so they can understate a week. Totals are recomputed from
+ * the per-service cells and any disagreement is recorded. Run after
+ * corrections, so a figure a correction has already resolved is not reported.
+ */
+function recordTotalMismatches(
+  week: ParsedWeek,
+  statedTotals: Array<{ label: string; field: keyof ParsedService; stated: number | null }>
+) {
+  for (const { label, field, stated } of statedTotals) {
+    const parts = week.services
+      .map((s) => s[field])
+      .filter((v): v is number => typeof v === 'number');
+    if (stated === null || parts.length === 0) continue;
+    const sum = parts.reduce((a, b) => a + b, 0);
+    if (Math.abs(sum - stated) > 0.5) {
+      week.issues.push({
+        scope: field,
+        severity: 'corrected',
+        note: `${label} reported as ${stated} in the spreadsheet but the per-service figures total ${sum}; the spreadsheet formula omitted a service column. Imported as ${sum}.`,
+      });
+    }
+  }
 }
 
 function applySourceCorrection(week: ParsedWeek) {
@@ -542,6 +624,7 @@ function applySourceCorrection(week: ParsedWeek) {
   for (const s of week.services) {
     if (correction.clearOnlineFor?.includes(s.service_time)) s.online_attendance = null;
     if (correction.clearZeroOnline && s.online_attendance === 0) s.online_attendance = null;
+    if (correction.onlineOnly) s.kind = 'online_rebroadcast';
   }
 
   const scope = correction.scope
@@ -582,7 +665,7 @@ function givingColumnsOf(ws: ExcelJS.Worksheet): Map<string, ParsedGiving> {
     tithes: rowOf(/^Tithes & Offerings$/i),
     ftg: rowOf(/^First Time Givers$/i),
     ftgAmount: rowOf(/^First Time Givers Amount$/i),
-    donors: rowOf(/^Number of donors giving$/i),
+    donors: rowOf(/^Number of (donors|units) giving$/i),
     tap: rowOf(/^Tap Form Completions$/i),
   };
 
@@ -606,6 +689,50 @@ function givingColumnsOf(ws: ExcelJS.Worksheet): Map<string, ParsedGiving> {
     });
   }
   return out;
+}
+
+/**
+ * Collapses sheets that were duplicated rather than filled in: where two sheets
+ * land on the same date and report the same attendance, one is a copy and is
+ * dropped. Sheets that disagree are left alone so the report still raises them.
+ */
+function dedupeWeeks(weeks: ParsedWeek[]): ParsedWeek[] {
+  const fingerprint = (w: ParsedWeek) =>
+    JSON.stringify([
+      w.status,
+      w.services.map((s) => [
+        s.service_time,
+        s.adult_attendance,
+        s.kids_attendance,
+        s.online_attendance,
+      ]),
+    ]);
+
+  const byDate = new Map<string, ParsedWeek[]>();
+  for (const w of weeks) {
+    if (!byDate.has(w.service_date)) byDate.set(w.service_date, []);
+    byDate.get(w.service_date)!.push(w);
+  }
+
+  const out: ParsedWeek[] = [];
+  for (const [, group] of byDate) {
+    if (group.length === 1 || new Set(group.map(fingerprint)).size > 1) {
+      out.push(...group);
+      continue;
+    }
+    const kept = group[group.length - 1];
+    kept.issues.push({
+      scope: 'sheet',
+      severity: 'corrected',
+      note: `Also appears on ${group.length - 1} duplicate sheet(s) (${group
+        .slice(0, -1)
+        .map((w) => `"${w.sheet_name}"`)
+        .join(', ')}) with identical figures; imported once.`,
+    });
+    out.push(kept);
+  }
+
+  return out.sort((a, b) => a.service_date.localeCompare(b.service_date));
 }
 
 /** Accepts a path on disk or the raw bytes of an uploaded workbook. */
@@ -724,5 +851,9 @@ export async function parseWorkbook(source: string | Buffer): Promise<ParseResul
     week.giving = newest.giving;
   }
 
-  return { weeks, skippedSheets, givingConflicts };
+  for (const week of weeks) {
+    if (SOURCE_CORRECTIONS[week.service_date]?.clearGiving) week.giving = null;
+  }
+
+  return { weeks: dedupeWeeks(weeks), skippedSheets, givingConflicts };
 }

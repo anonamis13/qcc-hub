@@ -178,8 +178,11 @@ export function buildImportReport(result: ParseResult): ImportReport {
       }
     }
 
+    const inPersonExplained = w.issues.some(
+      (i) => i.scope === 'in_person' && i.severity === 'warning'
+    );
     const total = inPersonTotal(w);
-    if (total != null && medianInPerson && (total < medianInPerson * 0.4 || total > medianInPerson * 2.5)) {
+    if (!inPersonExplained && total != null && medianInPerson && (total < medianInPerson * 0.4 || total > medianInPerson * 2.5)) {
       problems.push(
         `${w.service_date}: in-person total of ${total} is far from the ${medianInPerson} median${w.note ? ` (note: "${w.note}")` : ''}`
       );
